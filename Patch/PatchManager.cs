@@ -122,6 +122,16 @@ namespace MediaInfoKeeper.Patch {
             });
 
             registrations.Add(new PatchRegistration {
+                Name = nameof(ParallelEpisodeRefresh),
+                Initialize = _ => ParallelEpisodeRefresh.Initialize(logger),
+                Configure = options => ParallelEpisodeRefresh.Enabled =
+                    IsPluginEnabled(options) && options.Enhance.TakeOverRefreshQueue,
+                IsEnabled = options => IsPluginEnabled(options) && options.Enhance.TakeOverRefreshQueue,
+                IsReady = () => ParallelEpisodeRefresh.IsReady,
+                Notes = () => "在原生递归中并发刷新同一季的分集"
+            });
+
+            registrations.Add(new PatchRegistration {
                 Name = "MetadataRefreshAllowFfProcess",
                 Initialize = _ => MetadataRefreshAllowFfProcess.Initialize(logger, true),
                 Configure = options => MetadataRefreshAllowFfProcess.Configure(
@@ -425,10 +435,10 @@ namespace MediaInfoKeeper.Patch {
 
             registrations.Add(new PatchRegistration {
                 Name = "DeepDelete",
-                Initialize = options => DeepDelete.Initialize(logger, options.Enhance.EnableDeepDelete),
-                Configure = options =>
-                    DeepDelete.Configure(IsPluginEnabled(options) && options.Enhance.EnableDeepDelete),
-                IsEnabled = options => IsPluginEnabled(options) && options.Enhance.EnableDeepDelete,
+                Initialize = options => DeepDelete.Initialize(logger, options),
+                Configure = DeepDelete.Configure,
+                IsEnabled = options => IsPluginEnabled(options) &&
+                    (options.Enhance.EnableDeepDelete || options.MediaInfo?.DeleteMediaInfoJsonOnRemove == true),
                 IsReady = () => DeepDelete.IsReady
             });
 
@@ -532,10 +542,10 @@ namespace MediaInfoKeeper.Patch {
 
             registrations.Add(new PatchRegistration {
                 Name = "EnforceLibraryOrder",
-                Initialize = options => EnforceLibraryOrder.Initialize(logger, options.Enhance.EnforceLibraryOrder),
+                Initialize = options => EnforceLibraryOrder.Initialize(logger, options.Library.EnforceLibraryOrder),
                 Configure = options =>
-                    EnforceLibraryOrder.Configure(IsPluginEnabled(options) && options.Enhance.EnforceLibraryOrder),
-                IsEnabled = options => IsPluginEnabled(options) && options.Enhance.EnforceLibraryOrder,
+                    EnforceLibraryOrder.Configure(IsPluginEnabled(options) && options.Library.EnforceLibraryOrder),
+                IsEnabled = options => IsPluginEnabled(options) && options.Library.EnforceLibraryOrder,
                 IsReady = () => EnforceLibraryOrder.IsReady
             });
 
@@ -560,18 +570,6 @@ namespace MediaInfoKeeper.Patch {
                 },
                 IsReady = () => MergeMultiVersion.IsReady,
                 IsWaiting = () => false
-            });
-
-            registrations.Add(new PatchRegistration {
-                Name = "LibrayProviderSettings",
-                Initialize = options => LibrayProviderSettings.Initialize(
-                    logger,
-                    options.Enhance.EnableLibrayProviderSettings),
-                Configure = options => LibrayProviderSettings.Configure(
-                    IsPluginEnabled(options) && options.Enhance.EnableLibrayProviderSettings),
-                IsEnabled = options => IsPluginEnabled(options) && options.Enhance.EnableLibrayProviderSettings,
-                IsReady = () => LibrayProviderSettings.IsReady,
-                Notes = () => "prefer TheMovieDb defaults"
             });
 
             registrations.Add(new PatchRegistration {
@@ -643,6 +641,7 @@ namespace MediaInfoKeeper.Patch {
             safe.IntroSkip ??= new IntroSkipOptions();
             safe.GetNetWorkOptions();
             safe.Enhance ??= new EnhanceOptions();
+            safe.Library ??= new LibrarySettings();
             safe.MetaData ??= new MetaDataOptions();
 #if DEBUG
             safe.Debug ??= new DebugOptions();

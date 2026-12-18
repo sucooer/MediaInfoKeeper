@@ -23,6 +23,7 @@ namespace MediaInfoKeeper.Services {
 
         private static readonly Dictionary<long, ExtractionRequest> InFlightExtractions = new();
 
+        private static int thumbnailCount;
         private static int maxConcurrentCount = 1;
         private static int activeCount;
         private static int waitingCount;
@@ -43,11 +44,14 @@ namespace MediaInfoKeeper.Services {
         ///     获取媒体信息提取 runner 的实时队列状态。
         /// </summary>
         public static QueueStats GetQueueStats() {
-            return new QueueStats {
-                Waiting = Math.Max(0, Volatile.Read(ref waitingCount)),
-                Running = Math.Max(0, Volatile.Read(ref activeCount)),
-                MaxConcurrent = GetMaxConcurrent()
-            };
+            lock (QueueSync) {
+                return new QueueStats {
+                    Waiting = waitingCount,
+                    Running = InFlightExtractions.Count + thumbnailCount - waitingCount,
+                    Total = InFlightExtractions.Count + thumbnailCount,
+                    MaxConcurrent = GetMaxConcurrent()
+                };
+            }
         }
 
         /// <summary>
@@ -92,6 +96,22 @@ namespace MediaInfoKeeper.Services {
 
             return extractionTask == null ||
                    await extractionTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        // 与提取共用工作线程和低优先级队列，按视频去重由缩略图入口负责。
+        internal static Task<bool> QueueThumbnailAsync(Func<Task<bool>> generate, CancellationToken token) {
+            var request = new ExtractionRequest {
+                GenerateThumbnail = generate,
+                CancellationToken = token,
+                Completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+            };
+            lock (QueueSync) {
+                LowExtractionQueue.Enqueue(request);
+                thumbnailCount++;
+                waitingCount++;
+                StartWorkersInsideLock();
+            }
+            return request.Completion.Task;
         }
 
         private static Task<bool> QueueExtraction(
@@ -183,7 +203,26 @@ namespace MediaInfoKeeper.Services {
                     request = TakeNextRequestInsideLock();
                 }
 
-                await ProcessExtractionAsync(request).ConfigureAwait(false);
+                if (request.GenerateThumbnail == null) {
+                    await ProcessExtractionAsync(request).ConfigureAwait(false);
+                    continue;
+                }
+
+                try {
+                    request.CancellationToken.ThrowIfCancellationRequested();
+                    request.Completion.TrySetResult(await request.GenerateThumbnail().ConfigureAwait(false));
+                }
+                catch (OperationCanceledException ex) {
+                    request.Completion.TrySetCanceled(ex.CancellationToken);
+                }
+                catch (Exception ex) {
+                    request.Completion.TrySetException(ex);
+                }
+                finally {
+                    lock (QueueSync) {
+                        thumbnailCount--;
+                    }
+                }
             }
         }
 
@@ -259,17 +298,19 @@ namespace MediaInfoKeeper.Services {
             /// <summary>已进入 runner 但尚未获取并发槽的任务数。</summary>
             public int Waiting { get; set; }
 
-            /// <summary>已获取并发槽并正在执行的任务数。</summary>
+            /// <summary>已占用的并发槽数。</summary>
             public int Running { get; set; }
 
             /// <summary>当前配置允许的最大并发数。</summary>
             public int MaxConcurrent { get; set; }
 
             /// <summary>尚未完成的任务总数。</summary>
-            public int Total => Waiting + Running;
+            public int Total { get; init; }
         }
 
         private sealed class ExtractionRequest {
+            public Func<Task<bool>> GenerateThumbnail { get; init; }
+
             public long InternalId { get; set; }
 
             public string Source { get; set; }

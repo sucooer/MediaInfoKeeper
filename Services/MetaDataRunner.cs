@@ -4,9 +4,11 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.Entities;
-using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Entities.Audio;
+using MediaInfoKeeper.Patch;
 using MediaBrowser.Controller.Providers;
+using MediaBrowser.Controller.Library;
 
 namespace MediaInfoKeeper.Services {
     /// <summary>
@@ -19,6 +21,12 @@ namespace MediaInfoKeeper.Services {
         private static readonly LinkedList<RefreshRequest>[] Ready = { new(), new(), new(), new() };
 
         private static readonly Dictionary<long, RefreshRequest> InFlightRefreshes = new();
+
+        // 只跟踪已派发的顶层请求，递归分集借用的槽位不增加剩余任务数。
+        private static readonly HashSet<RefreshRequest> RunningRoots = new();
+        private static readonly AsyncLocal<RefreshRequest> Current = new();
+
+        internal static long? CurrentRootId => Current.Value?.InternalId;
 
         private static int maxConcurrentCount = 3;
         private static int activeCount;
@@ -43,6 +51,7 @@ namespace MediaInfoKeeper.Services {
                 return new QueueStats {
                     Waiting = waitingCount,
                     Running = activeCount,
+                    Total = waitingCount + RunningRoots.Sum(r => r.Remaining),
                     MaxConcurrent = maxConcurrentCount
                 };
             }
@@ -68,29 +77,6 @@ namespace MediaInfoKeeper.Services {
             await refreshTask.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        /// <summary>
-        ///     使用插件默认的入库元数据刷新选项刷新单个条目。
-        /// </summary>
-        /// <param name="internalId">Emby 条目内部 ID。</param>
-        /// <param name="cancellationToken">取消标记。</param>
-        public static async Task RefreshMetaDataAsync(
-            long internalId,
-            CancellationToken cancellationToken = default,
-            RefreshPriority priority = RefreshPriority.Normal,
-            bool allowFfProcess = false) {
-            var options = new MetadataRefreshOptions(new DirectoryService(Plugin.SharedLogger, Plugin.FileSystem)) {
-                EnableRemoteContentProbe = false,
-                MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
-                ReplaceAllMetadata = true,
-                ImageRefreshMode = MetadataRefreshMode.FullRefresh,
-                ReplaceAllImages = true,
-                EnableThumbnailImageExtraction = Plugin.Instance?.Options?.MainPage?.PlugginEnabled ?? true,
-                EnableSubtitleDownloading = false
-            };
-            await RefreshMetaDataAsync(internalId, options, cancellationToken, priority, allowFfProcess: allowFfProcess)
-                .ConfigureAwait(false);
-        }
-
         private static Task QueueRefresh(
             long internalId,
             MetadataRefreshOptions options,
@@ -105,16 +91,14 @@ namespace MediaInfoKeeper.Services {
                 RefreshRequest tail = null;
                 for (var current = head; current != null; current = current.Next) {
                     tail = current;
+                    // 只有链首可能正在执行。新请求只与等待项合并，仍按同一 ID 串行执行。
+                    if (current == head && current.ReadyNode == null) continue;
+
                     // 可取消的请求不能替其他调用方承担刷新，否则取消会连带丢失工作。
                     var sameToken = current.CancellationToken == cancellationToken;
                     if (!sameToken && current.CancellationToken.CanBeCanceled) continue;
 
                     var covered = CoversRefresh(current.Options, options);
-                    if (current == head && current.ReadyNode == null) {
-                        if (covered && (!allowFfProcess || current.AllowFfProcess)) return current.Completion.Task;
-                        continue;
-                    }
-
                     // 选项各有侧重时分别执行，避免把单条目的替换操作扩大到递归子项。
                     var canReplace = sameToken && CoversRefresh(options, current.Options);
                     if (!covered && !canReplace) continue;
@@ -157,9 +141,7 @@ namespace MediaInfoKeeper.Services {
 
         private static bool CoversRefresh(MetadataRefreshOptions existing, MetadataRefreshOptions requested) {
             if (requested.Recursive) {
-                // Default 递归由 Emby 校验子项，完整递归由插件展开，两种路径不能互相替代。
-                if (!existing.Recursive || ShouldExpandRecursive(existing) != ShouldExpandRecursive(requested))
-                    return false;
+                if (!existing.Recursive) return false;
                 if (existing.RefreshPaths?.Length > 0 &&
                     (requested.RefreshPaths == null || !existing.RefreshPaths.SequenceEqual(requested.RefreshPaths)))
                     return false;
@@ -181,6 +163,7 @@ namespace MediaInfoKeeper.Services {
                     request.ReadyNode = null;
                     waitingCount--;
                     activeCount++;
+                    RunningRoots.Add(request);
                     _ = Task.Run(() => ProcessRefreshAsync(request));
                 }
             }
@@ -194,12 +177,11 @@ namespace MediaInfoKeeper.Services {
 
                 item = Plugin.LibraryManager?.GetItemById(request.InternalId);
                 if (item != null) {
-                    if (ShouldExpandRecursive(request.Options) && item is Folder folder)
-                        await RefreshRecursiveFolderAsync(folder, request)
-                            .ConfigureAwait(false);
-                    else
-                        await RefreshItemAsync(item, request.Options, request.CancellationToken, request.AllowFfProcess)
-                            .ConfigureAwait(false);
+                    InitializeRemaining(request, item);
+                    Current.Value = request;
+                    await Plugin.MetaDataService.RefreshMetaDataAsync(item, request.Options, request.CancellationToken,
+                            request.AllowFfProcess)
+                        .ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException ex) {
@@ -212,118 +194,161 @@ namespace MediaInfoKeeper.Services {
                 Plugin.SharedLogger?.Debug(ex.StackTrace);
             }
             finally {
+                Current.Value = null;
                 lock (QueueSync) {
                     activeCount--;
-                    if (request.Next != null) {
-                        var next = request.Next;
-                        next.ValidateAssociationAfterRefresh |= request.ValidateAssociationAfterRefresh;
-                        InFlightRefreshes[request.InternalId] = next;
-                        next.ReadyNode = Ready[(int)next.Priority].AddLast(next);
-                    }
-                    else {
-                        InFlightRefreshes.Remove(request.InternalId);
-                    }
-
-                    // 先更新队列再通知调用方，避免下一次提交复用已完成的任务。
-                    if (cancellation != null) request.Completion.TrySetCanceled(cancellation.CancellationToken);
-                    else request.Completion.TrySetResult(true);
-
-                    if (request.Next == null && request.ValidateAssociationAfterRefresh)
-                        QueueAssociationValidation(request.InternalId);
-                    else DispatchInsideLock();
+                    RunningRoots.Remove(request);
+                    CompleteInsideLock(request, cancellation);
                 }
             }
         }
 
-        private static async Task RefreshItemAsync(
-            BaseItem item,
-            MetadataRefreshOptions options,
-            CancellationToken cancellationToken,
-            bool allowFfProcess) {
-            if (item is Series or Season or Episode) {
-                var name = item is Episode ? item.FileName : item.Name;
-                if (item is Season season) {
-                    var seriesName = string.IsNullOrWhiteSpace(season.SeriesName) ? season.Series?.Name : season.SeriesName;
-                    if (!string.IsNullOrWhiteSpace(seriesName)) name = $"{seriesName} {season.Name}";
+        private static void CompleteInsideLock(RefreshRequest request, OperationCanceledException cancellation) {
+            if (request.Next != null) {
+                var next = request.Next;
+                InFlightRefreshes[request.InternalId] = next;
+                next.ReadyNode = Ready[(int)next.Priority].AddLast(next);
+            }
+            else {
+                InFlightRefreshes.Remove(request.InternalId);
+            }
+
+            // 先更新队列再通知调用方，避免下一次提交复用已完成的任务。
+            if (cancellation != null) request.Completion.TrySetCanceled(cancellation.CancellationToken);
+            else request.Completion.TrySetResult(true);
+
+            DispatchInsideLock();
+        }
+
+        private static void InitializeRemaining(RefreshRequest request, BaseItem item) {
+            if (!request.Options.Recursive || item is not Folder folder ||
+                !ParallelEpisodeRefresh.IsReady || !ParallelEpisodeRefresh.Enabled ||
+                request.Options.RefreshPaths?.Length > 0) return;
+
+            try {
+                var token = request.CancellationToken;
+                // 按原生验证范围做 COUNT，不枚举或缓存子项。虚拟专辑通过 AlbumIds 关联音轨。
+                var query = new InternalItemsQuery { Recursive = true, ForceOriginalFolders = true, AllowOwnedItems = true };
+                if (folder is MusicAlbum) {
+                    query.AlbumIds = new[] { folder.InternalId };
+                    query.IncludeItemTypes = new[] { nameof(Audio) };
+                }
+                else {
+                    query.AncestorIds = folder.GetIdsForAncestorIdsQuery(null, null, token);
+                    if (query.AncestorIds.Length == 0) return;
                 }
 
-                Plugin.SharedLogger?.Info("刷新元数据 {0} {1} id={2} metadata={3} images={4}",
-                    item.GetType().Name, name, item.InternalId, options.MetadataRefreshMode, options.ImageRefreshMode);
+                var count = Plugin.Instance.ItemRepository.GetCount(query, token);
+                // 整库只计物理目录下的内容，直接刷新剧、季等文件夹时也计入其自身。
+                if (folder is CollectionFolder) request.LibraryRoots = query.AncestorIds;
+                else count++;
+                lock (QueueSync) request.Remaining = Math.Max(1, count);
             }
-            else if (item is Video or Audio) Plugin.SharedLogger?.Info("刷新元数据 {0}", item.FileName);
-
-            var previousSeriesKey = (item as Series)?.PresentationUniqueKey;
-            await Plugin.MetaDataService
-                .RefreshMetaDataAsync(item, options, cancellationToken, allowFfProcess)
-                .ConfigureAwait(false);
-
-            if (item is Series series &&
-                !string.Equals(previousSeriesKey, series.PresentationUniqueKey, StringComparison.Ordinal)) {
-                // 剧识别后展示标识可能改变。按物理祖先关系找季和集，不能依赖此时已经失效的展示关联。
-                var children = Plugin.LibraryManager.GetItemList(new InternalItemsQuery {
-                    AncestorIds = new[] { series.InternalId },
-                    IncludeItemTypes = new[] { nameof(Season), nameof(Episode) },
-                    Recursive = true,
-                    GroupByPresentationUniqueKey = false
-                });
-                foreach (var child in children)
-                    if (!string.Equals(child.SeriesPresentationUniqueKey, series.PresentationUniqueKey,
-                            StringComparison.Ordinal))
-                        QueueAssociationValidation(child.InternalId);
+            catch (Exception ex) when (ex is not OperationCanceledException) {
+                Plugin.SharedLogger?.Warn("统计刷新条目失败 id={0}，按单个任务显示：{1}", item.InternalId, ex.Message);
             }
         }
 
-        private static void QueueAssociationValidation(long itemId) {
+        // 最后一项保留到整个请求收尾，取消或失败后由 RunningRoots 统一移除。
+        internal static Task<ItemUpdateType> TrackRecursiveItem(long id, Task<ItemUpdateType> task) {
+            var request = Current.Value;
+            if (request == null || Volatile.Read(ref request.Remaining) <= 1 ||
+                Array.IndexOf(request.LibraryRoots, id) >= 0) return task;
+
+            // 叶子节点通常同步完成，直接复用原任务。
+            if (!task.IsCompleted) return AwaitCompletionAsync(request, task);
+            DecrementRemaining(request);
+            return task;
+        }
+
+        private static async Task<ItemUpdateType> AwaitCompletionAsync(RefreshRequest request, Task<ItemUpdateType> task) {
+            try {
+                return await task.ConfigureAwait(false);
+            }
+            finally {
+                DecrementRemaining(request);
+            }
+        }
+
+        private static void DecrementRemaining(RefreshRequest request) {
             lock (QueueSync) {
-                if (InFlightRefreshes.TryGetValue(itemId, out var existing)) {
-                    // 不能被普通去重吞掉：当前刷新可能已使用旧剧标识，结束后必须再校验一次。
-                    existing.ValidateAssociationAfterRefresh = true;
-                    return;
-                }
-
-                var options = new MetadataRefreshOptions(new DirectoryService(Plugin.SharedLogger, Plugin.FileSystem)) {
-                    MetadataRefreshMode = MetadataRefreshMode.ValidationOnly,
-                    ImageRefreshMode = MetadataRefreshMode.ValidationOnly,
-                    EnableRemoteContentProbe = false,
-                    EnableThumbnailImageExtraction = false,
-                    EnableSubtitleDownloading = false,
-                    Recursive = false
-                };
-                // 只提交，不在父任务中等待，保持并发数为 1 时也能继续执行。
-                _ = QueueRefresh(itemId, options, CancellationToken.None, RefreshPriority.Highest);
+                if (request.Remaining > 1) request.Remaining--;
             }
         }
 
-        private static async Task RefreshRecursiveFolderAsync(Folder folder, RefreshRequest request) {
-            var parentOptions = new MetadataRefreshOptions(request.Options) {
-                Recursive = false
+        // 只给 runner 持有的递归任务借出空闲槽位。父任务自己执行一路，永不等待空闲槽。
+        internal static bool TryBorrowEpisodeSlots(MetadataRefreshOptions options, int count, out int extra) {
+            extra = 0;
+            var parent = Current.Value;
+            if (parent == null || !ReferenceEquals(parent.Options.DirectoryService, options.DirectoryService)) return false;
+            lock (QueueSync) {
+                if (maxConcurrentCount <= 1 || !InFlightRefreshes.TryGetValue(parent.InternalId, out var active) ||
+                    active != parent) return false;
+                extra = Math.Clamp(maxConcurrentCount - activeCount, 0, count - 1);
+                activeCount += extra;
+                return true;
+            }
+        }
+
+        internal static void ReturnEpisodeSlot() {
+            lock (QueueSync) {
+                activeCount--;
+                DispatchInsideLock();
+            }
+        }
+
+        // 原生单集递归必须执行（含新增事件和更新结果）。只等待已启动的同 ID 任务，
+        // 不等待排队任务，否则所有槽位都被父任务占用时无法继续。
+        internal static async Task<ItemUpdateType> RunEpisodeAsync(
+            Episode episode, MetadataRefreshOptions options, CancellationToken token, Func<Task<ItemUpdateType>> run) {
+            var id = episode.InternalId;
+            var request = new RefreshRequest {
+                InternalId = id, Options = options, CancellationToken = token,
+                AllowFfProcess = Current.Value.AllowFfProcess
             };
-            await RefreshItemAsync(folder, parentOptions, request.CancellationToken, request.AllowFfProcess)
-                .ConfigureAwait(false);
-
-            foreach (var child in folder.GetRecursiveChildren()) {
-                if (child == null ||
-                    child.InternalId == folder.InternalId ||
-                    !request.Options.RefreshItem(child))
-                    continue;
-
-                var childOptions = new MetadataRefreshOptions(request.Options) {
-                    Recursive = false
-                };
-                _ = QueueRefresh(
-                    child.InternalId,
-                    childOptions,
-                    CancellationToken.None,
-                    request.Priority,
-                    allowFfProcess: request.AllowFfProcess);
+            while (true) {
+                token.ThrowIfCancellationRequested();
+                Task running;
+                lock (QueueSync) {
+                    InFlightRefreshes.TryGetValue(id, out var head);
+                    if (head == null || head.ReadyNode != null) {
+                        if (head != null) {
+                            head.ReadyNode.List.Remove(head.ReadyNode);
+                            head.ReadyNode = null;
+                            // 被递归覆盖的等待项沿用原来的完成通知，否则保留在链首之后。
+                            if (head.CancellationToken == token && (!head.AllowFfProcess || request.AllowFfProcess) &&
+                                head.Options.SearchResult == null && CoversRefresh(options, head.Options)) {
+                                waitingCount--;
+                                head.Options = options;
+                                head.AllowFfProcess = request.AllowFfProcess;
+                                request = head;
+                            }
+                            else request.Next = head;
+                        }
+                        InFlightRefreshes[id] = request;
+                        break;
+                    }
+                    running = head.Completion.Task;
+                }
+                try {
+                    await running.WaitAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested) {
+                    // 其他调用方取消不影响本次递归。
+                }
             }
-        }
 
-        private static bool ShouldExpandRecursive(MetadataRefreshOptions options) {
-            return options.Recursive &&
-                   (options.MetadataRefreshMode == MetadataRefreshMode.FullRefresh ||
-                    options.ImageRefreshMode == MetadataRefreshMode.FullRefresh ||
-                    options.ReplaceAllMetadata || options.ReplaceAllImages || options.ReplaceThumbnailImages);
+            OperationCanceledException cancellation = null;
+            try {
+                return await run().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) {
+                cancellation = ex;
+                throw;
+            }
+            finally {
+                lock (QueueSync) CompleteInsideLock(request, cancellation);
+            }
         }
 
         /// <summary>
@@ -340,10 +365,13 @@ namespace MediaInfoKeeper.Services {
             public int MaxConcurrent { get; set; }
 
             /// <summary>尚未完成的任务总数。</summary>
-            public int Total => Waiting + Running;
+            public int Total { get; init; }
         }
 
         private sealed class RefreshRequest {
+            public int Remaining = 1;
+            public long[] LibraryRoots = Array.Empty<long>();
+
             public long InternalId { get; set; }
 
             public MetadataRefreshOptions Options { get; set; }
@@ -360,8 +388,6 @@ namespace MediaInfoKeeper.Services {
             public RefreshRequest Next { get; set; }
 
             public LinkedListNode<RefreshRequest> ReadyNode { get; set; }
-
-            public bool ValidateAssociationAfterRefresh { get; set; }
         }
     }
 }

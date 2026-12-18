@@ -28,6 +28,7 @@ namespace MediaInfoKeeper.Options {
 
         public override string EditorDescription => string.Empty;
 
+        [Description("每次刷新时，按顺序查询已启用的片头片尾刮削器。任一刮削器写入有效片头或片尾后，就会跳过后续刮削器。美剧可优先查 TheIntroDB，国产剧可优先查 TheortherDB。")]
         public GenericItemList ScraperEntries { get; set; } = new();
 
         [Browsable(false)] public ScraperEditorOptions ScrapersEditor { get; set; } = new();
@@ -85,8 +86,9 @@ namespace MediaInfoKeeper.Options {
         public void Initialize() {
             EnsureScraperEditors();
             ScraperEntries = new GenericItemList(new[] {
-                CreateScraperEntry(IntroDbProvider.ProviderName, "适用条目：集；刮削片头片尾标记。", "metadata.scraper.introDb"),
                 CreateScraperEntry(TheIntroDbProvider.ProviderName, "适用条目：电影、集；刮削片头片尾标记。", "metadata.scraper.theIntroDb"),
+                CreateScraperEntry(IntroDbProvider.ProviderName, "适用条目：集；刮削片头片尾标记。", "metadata.scraper.introDb"),
+                CreateScraperEntry(TodbEditorOptions.ScraperName, "适用条目：电影、集；刮削片头片尾标记。", "metadata.scraper.todb"),
                 CreateScraperEntry(DanmuProvider.ProviderName, "适用条目：电影、集；刮削弹幕。", "metadata.scraper.danmu"),
                 CreateScraperEntry(DoubanRoleProvider.ProviderName, "适用条目：电影、剧集、集；使用豆瓣人物角色名。")
             });
@@ -112,6 +114,7 @@ namespace MediaInfoKeeper.Options {
             ScrapersEditor ??= new ScraperEditorOptions();
             ScrapersEditor.TheIntroDb ??= new TheIntroDbEditorOptions();
             ScrapersEditor.IntroDb ??= new IntroDbEditorOptions();
+            ScrapersEditor.Todb ??= new TodbEditorOptions();
             ScrapersEditor.Danmu ??= new DanmuEditorOptions();
         }
 
@@ -248,6 +251,16 @@ namespace MediaInfoKeeper.Options {
             public string ApiKey { get; set; } = string.Empty;
         }
 
+        public class TodbEditorOptions : EditableOptionsBase {
+            internal const string ScraperName = "TheortherDB";
+
+            public override string EditorTitle => string.Empty;
+
+            [DisplayName("API Key")]
+            [Description("查询可留空。可在 https://playback.theotherdb.org/keys 获取播放密钥。")]
+            public string ApiKey { get; set; } = string.Empty;
+        }
+
         public class ScraperEditorOptions : EditableOptionsBase {
             public override string EditorTitle => string.Empty;
 
@@ -256,6 +269,9 @@ namespace MediaInfoKeeper.Options {
 
             [DisplayName("IntroDB")]
             public IntroDbEditorOptions IntroDb { get; set; } = new();
+
+            [DisplayName(TodbEditorOptions.ScraperName)]
+            public TodbEditorOptions Todb { get; set; } = new();
 
             [DisplayName("Danmu")]
             public DanmuEditorOptions Danmu { get; set; } = new();

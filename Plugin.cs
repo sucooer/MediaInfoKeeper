@@ -4,8 +4,6 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json.Nodes;
-using System.Threading;
-using System.Threading.Tasks;
 using Emby.Web.GenericEdit.Elements;
 using MediaBrowser.Common;
 using MediaBrowser.Common.Net;
@@ -41,7 +39,6 @@ using MediaInfoKeeper.Services;
 using MediaInfoKeeper.Services.IntroSkip;
 using MediaInfoKeeper.Store;
 using MediaInfoKeeper.Web;
-using MediaInfoKeeper.Web.Handler;
 using static MediaInfoKeeper.Options.EnhanceOptions;
 using JsonSerializerOptions = System.Text.Json.JsonSerializerOptions;
 
@@ -83,7 +80,7 @@ namespace MediaInfoKeeper {
         private readonly IMediaMountManager mediaMountManager;
         private readonly ITaskManager taskManager;
         private readonly ReleaseInfoService releaseInfoService;
-        private readonly SemaphoreSlim itemAddedSemaphore;
+        private readonly AutoRefreshService autoRefreshService;
 
         internal static IProviderManager ProviderManager { get; private set; }
         internal static IFileSystem FileSystem { get; private set; }
@@ -94,7 +91,7 @@ namespace MediaInfoKeeper {
 
         internal IItemRepository ItemRepository { get; }
 
-        private bool PlugginEnabled;
+        internal bool PlugginEnabled { get; private set; }
         internal readonly PluginOptionsStore OptionsStore;
         internal readonly MainPageOptionsStore MainPageOptionsStore;
         internal readonly MediaInfoOptionsStore MediaInfoOptionsStore;
@@ -174,7 +171,7 @@ namespace MediaInfoKeeper {
             PersistOptionsOnStartup(initialOptions);
             ConfigureRunners(initialOptions);
             var itemAddedMaxConcurrent = Math.Max(1, initialOptions?.MediaInfo?.MaxConcurrentCount ?? 1);
-            itemAddedSemaphore = new SemaphoreSlim(itemAddedMaxConcurrent, itemAddedMaxConcurrent);
+            autoRefreshService = new AutoRefreshService(this, itemAddedMaxConcurrent);
             PatchManager.Initialize(Logger, initialOptions, activityManager);
 
             PlugginEnabled = initialOptions.MainPage?.PlugginEnabled ?? true;
@@ -209,7 +206,7 @@ namespace MediaInfoKeeper {
 
             ConfigureStrmFileWatcher();
 
-            this.libraryManager.ItemAdded += OnItemAdded;
+            this.libraryManager.ItemAdded += autoRefreshService.OnItemAdded;
             this.libraryManager.ItemRemoved += OnItemRemoved;
             this.userDataManager.UserDataSaved += OnUserDataSaved;
             this.providerManager.RefreshCompleted += OnRefreshCompleted;
@@ -253,7 +250,7 @@ namespace MediaInfoKeeper {
                         new MainPageController(AppHost, GetPluginInfo(), MainPageOptionsStore,
                             MediaInfoOptionsStore,
                             IntroSkipOptionsStore, NetWorkOptionsStore,
-                            EnhanceOptionsStore, MetaDataOptionsStore
+                            EnhanceOptionsStore, MetaDataOptionsStore, OptionsStore
 #if DEBUG
                             , this.DebugOptionsStore
 #endif
@@ -413,6 +410,8 @@ namespace MediaInfoKeeper {
                 NormalizeScopedLibraries(itemAddedTaskEditor.ItemAddedMediaInfoLibraries);
             itemAddedTaskEditor.ItemAddedRefreshMetadataLibraries =
                 NormalizeScopedLibraries(itemAddedTaskEditor.ItemAddedRefreshMetadataLibraries);
+            itemAddedTaskEditor.ItemAddedThumbnailLibraries =
+                NormalizeScopedLibraries(itemAddedTaskEditor.ItemAddedThumbnailLibraries);
             itemAddedTaskEditor.ItemAddedIntroScanLibraries =
                 NormalizeScopedLibraries(itemAddedTaskEditor.ItemAddedIntroScanLibraries);
 
@@ -497,181 +496,6 @@ namespace MediaInfoKeeper {
             if (invalid.Count > 0) Logger.Warn("已移除失效媒体库范围配置: {0}", string.Join(",", invalid));
 
             return string.Join(",", normalized);
-        }
-
-        /// <summary>处理新入库条目，按配置执行持久化或恢复。</summary>
-        private void OnItemAdded(object sender, ItemChangeEventArgs e) {
-            var item = e?.Item;
-            if (item == null) return;
-
-            var itemId = item.InternalId;
-            var itemDisplayName = item.FileName ?? item.Path;
-
-            _ = Task.Run(async () => {
-                var semaphoreHeld = false;
-                try {
-                    await itemAddedSemaphore.WaitAsync().ConfigureAwait(false);
-                    semaphoreHeld = true;
-
-                    if (!PlugginEnabled)
-                        // 未启用持久化，直接跳过。
-                        return;
-
-                    var pluginOptions = OptionsStore.GetOptions();
-                    var itemAddedOptions = pluginOptions?.MainPage?.ItemAddedTaskEditor;
-                    var libraryScopeKeys = LibraryService.GetItemLibraryScopeKeys(item);
-                    var extractMediaInfo = LibraryService.IsLibraryScopeMatch(
-                        libraryScopeKeys,
-                        itemAddedOptions?.ItemAddedMediaInfoLibraries);
-                    var refreshMetadata = LibraryService.IsLibraryScopeMatch(
-                        libraryScopeKeys,
-                        itemAddedOptions?.ItemAddedRefreshMetadataLibraries);
-                    var scanIntro = item is Episode && LibraryService.IsLibraryScopeMatch(
-                        libraryScopeKeys,
-                        itemAddedOptions?.ItemAddedIntroScanLibraries);
-
-                    if (!(item is Video) && !(item is Audio)) {
-                        // 仅处理音视频条目,补刷 Series Season 等等。
-                        if (item is Folder && refreshMetadata) {
-                            _ = MetaDataRunner.RefreshMetaDataAsync(itemId, priority: RefreshPriority.Highest,
-                                allowFfProcess: true);
-                        }
-
-                        return;
-                    }
-
-                    Logger.Info($"新入库事件 {item.FileName ?? item.Path}");
-
-                    // 判断当前条目是否已有 MediaInfo。
-                    var hasMediaInfo = MediaInfoService.HasMediaInfo(item);
-                    if (!hasMediaInfo) {
-                        // 优先尝试从 JSON 恢复，减少首次提取耗时。
-                        Logger.Debug("尝试从 JSON 恢复 MediaInfo");
-                        var restoreResult = MediaSourceInfoStore.ApplyToItem(item);
-                        var shouldRefreshAfterRestore =
-                            restoreResult == MediaInfoDocument.MediaInfoRestoreResult.Failed;
-
-                        // 如果不存在Json文件，则使用ffprobe 提取一次
-                        if (shouldRefreshAfterRestore) {
-                            if (!extractMediaInfo)
-                                Logger.Info($"已关闭入库提取媒体信息，跳过提取 item={item.FileName ?? item.Path}");
-                            else
-                                try {
-                                    // 恢复失败时先触发媒体信息提取，再写入 JSON。
-                                    var extracted = await MediaInfoRunner.ExtractMediaInfoAsync(itemId, "入库媒体信息",
-                                            cancellationToken: CancellationToken.None,
-                                            priority: RefreshPriority.Highest)
-                                        .ConfigureAwait(false);
-                                    if (!extracted) Logger.Info($"入库媒体信息: 提取失败 item={itemDisplayName}");
-                                }
-                                catch (Exception extractEx) {
-                                    Logger.Error($"入库媒体信息: 提取异常 item={itemDisplayName}");
-                                    Logger.Error(extractEx.Message);
-                                    Logger.Debug(extractEx.StackTrace);
-                                }
-                        }
-                        // 使用Json媒体信息数据，恢复成功后触发当前条目刷新。
-                        else if (restoreResult == MediaInfoDocument.MediaInfoRestoreResult.Restored) {
-                            var itemPath = item.Path ?? item.ContainingFolderPath ?? item.InternalId.ToString();
-                            Logger.Info($"入库媒体信息: JSON 恢复成功 item={itemPath}");
-
-                            if (item is Video) ChaptersStore.ApplyToItem(item);
-
-                            if (item is Audio) EmbeddedInfoStore.ApplyToItem(item);
-                        }
-                    }
-                    // 所有需要媒体信息的任务启动完成后，后台等待媒体信息队列清空，再刷新元数据。
-                    await MediaInfoRunner.WaitForItemFinishAsync(itemId, CancellationToken.None)
-                            .ConfigureAwait(false);
-
-                    // 提取结束后统一落盘一次。ffprobe 钩子依赖 HasMediaInfo 的轮询窗口，
-                    // 慢提取（例如首次读取大文件）在窗口内拿不到媒体流，会导致 MediaSourceInfo 整段漏写。
-                    // 注意：真正的 ffprobe 由下面的刷新元数据触发，因此先刷新再落盘。
-                    //释放入库信号量
-                    itemAddedSemaphore.Release();
-                    semaphoreHeld =  false;
-
-                    if (refreshMetadata) {
-                        await MetaDataRunner.RefreshMetaDataAsync(itemId, priority: RefreshPriority.Highest, allowFfProcess: true);
-                    }
-
-                    await PersistMediaInfoWhenReadyAsync(itemId, itemDisplayName).ConfigureAwait(false);
-
-                    // 收藏通知和扫描收藏片头
-                    if (item is Episode newEpisode && newEpisode.ExtraType == null) {
-                        var series = LibraryService.GetSeries(newEpisode.SeriesId);
-                        if (series == null) {
-                            Logger.Info($"收藏入库通知跳过: 未找到所属剧集，episodeId={newEpisode.InternalId}");
-                        }
-                        else {
-                            var users = LibraryService.GetFavoriteUsersBySeriesId(series.InternalId);
-                            if (users.Count != 0) {
-                                // 有人收藏，开始执行扫描收藏媒体信息和片头，避免重复，判断未开启媒体库入库扫描
-                                var canScanIntro = pluginOptions?.IntroSkip?.ScanIntroOnFavorite == true && !scanIntro;
-                                if (canScanIntro)
-                                    _ = IntroScanRunner.ScanEpisodeAsync(newEpisode, "收藏入库",
-                                        priority: RefreshPriority.High);
-
-                                // 有人收藏，通知收藏入库
-                                Logger.Info($"收藏入库事件: 剧集={series.Name} {newEpisode.Name}, 收藏用户={string.Join(", ", users)}");
-                                var sentCount = NotificationApi.LibraryNewSendNotification(series, newEpisode, users);
-                                if (sentCount > 0) Logger.Info($"已发送入库通知: 剧集={series.Name} {newEpisode.Name}, 通知用户数={sentCount}");
-                            }
-                            else {
-                                Logger.Debug($"收藏入库通知跳过: 剧集={series.Name}，无收藏用户");
-                            }
-                        }
-                    }
-
-                    // 入库加入扫描片头队列
-                    if (scanIntro && item is Episode episode)
-                        _ = IntroScanRunner.ScanEpisodeAsync(episode, "入库片头扫描", priority: RefreshPriority.High);
-
-                }
-                catch (Exception ex) {
-                    // 记录异常，避免影响库事件流程。
-                    Logger.Error(ex.Message);
-                    Logger.Debug(ex.StackTrace);
-                }
-                finally {
-                    if (semaphoreHeld) itemAddedSemaphore.Release();
-                }
-            });
-        }
-
-        /// <summary>
-        ///     入库流程结束后补一次全量落盘。
-        ///     ffprobe 钩子最多轮询 6 秒等待 HasMediaInfo，实际 ffprobe 由刷新元数据触发，
-        ///     提取耗时超过窗口时不会写入 JSON，导致 MediaSourceInfo 段整段缺失。
-        ///     这里在刷新完成后轮询等待媒体流就绪，再以最新条目状态写一次完整 JSON。
-        /// </summary>
-        private async Task PersistMediaInfoWhenReadyAsync(long internalId, string displayName) {
-            const int maxAttempts = 30;
-            for (var attempt = 0; attempt < maxAttempts; attempt++) {
-                try {
-                    var latest = LibraryManager?.GetItemById(internalId);
-                    if (latest == null) {
-                        Logger.Warn($"入库媒体信息落盘跳过: 条目已不存在 item={displayName}");
-                        return;
-                    }
-
-                    if (MediaInfoService.HasMediaInfo(latest)) {
-                        MediaSourceInfoStore?.OverWriteToFile(latest);
-                        if (latest is Audio audio) EmbeddedInfoStore?.OverWriteToFile(audio);
-                        return;
-                    }
-                }
-                catch (Exception e) {
-                    Logger.Error($"入库媒体信息落盘失败 item={displayName}");
-                    Logger.Error(e.Message);
-                    Logger.Debug(e.StackTrace);
-                    return;
-                }
-
-                await Task.Delay(1000).ConfigureAwait(false);
-            }
-
-            Logger.Warn($"入库媒体信息落盘跳过: 等待媒体流超时 item={displayName}");
         }
 
         /// <summary> 收藏喜爱事件处 </summary>
@@ -818,7 +642,7 @@ namespace MediaInfoKeeper {
         }
 
         public void Dispose() {
-            libraryManager.ItemAdded -= OnItemAdded;
+            libraryManager.ItemAdded -= autoRefreshService.OnItemAdded;
             libraryManager.ItemRemoved -= OnItemRemoved;
             userDataManager.UserDataSaved -= OnUserDataSaved;
             providerManager.RefreshCompleted -= OnRefreshCompleted;
@@ -827,7 +651,7 @@ namespace MediaInfoKeeper {
             PrefetchService?.Dispose();
             StrmFileWatcher?.Dispose();
             IntroSkipPlaySessionMonitor?.Dispose();
-            GenerateThumbnailsRouteHandler.Shutdown();
+            ThumbnailService.Shutdown();
             if (ReferenceEquals(ReleaseInfoService, releaseInfoService)) ReleaseInfoService = null;
         }
     }

@@ -5,8 +5,8 @@
         <PackageTags>emby;plugin;pms;media;server;</PackageTags>
         <BaseOutputPath>Build\bin\</BaseOutputPath>
         <Version>1.7.6</Version>
-        <AssemblyVersion>1.7.6.3</AssemblyVersion>
-        <FileVersion>1.7.6.3</FileVersion>
+        <AssemblyVersion>1.7.6.5</AssemblyVersion>
+        <FileVersion>1.7.6.5</FileVersion>
         <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
         <TokenizerBundle Condition="'$(TokenizerBundle)' == ''">full</TokenizerBundle>
     </PropertyGroup>
@@ -58,6 +58,7 @@
         <EmbeddedResource Include="Resources\\ThumbImage.png"/>
         <EmbeddedResource Include="Resources\\mediainfokeeper.js"/>
         <EmbeddedResource Include="Resources\\ede.js"/>
+        <EmbeddedResource Include="Resources\\libraryorder.js"/>
     </ItemGroup>
     <ItemGroup>
         <PackageReference Include="DiscUtils.Udf" Version="0.16.13"/>
