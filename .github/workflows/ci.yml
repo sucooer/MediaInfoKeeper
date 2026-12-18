@@ -25,10 +25,6 @@ on:
         description: "Release version (for example: 1.6.6.10)"
         required: false
         type: string
-      beta_suffix:
-        description: "Beta suffix (optional, default: next available beta number)"
-        required: false
-        type: string
 
 permissions:
   contents: write
@@ -120,15 +116,7 @@ jobs:
 
           next_beta_version="$(increment_version "$app_version")"
 
-          latest_beta_suffix="$(git tag -l "v${next_beta_version}-beta.*" | sed -E 's/.*-beta\.([0-9]+)$/\1/' | sort -n | tail -n 1)"
-          if [[ -z "$latest_beta_suffix" ]]; then
-            next_beta_suffix="1"
-          else
-            next_beta_suffix="$((10#${latest_beta_suffix} + 1))"
-          fi
-
           echo "next_beta_version=$next_beta_version" >> "$GITHUB_OUTPUT"
-          echo "next_beta_suffix=$next_beta_suffix" >> "$GITHUB_OUTPUT"
 
       - name: Resolve release metadata
         id: release_metadata
@@ -137,7 +125,6 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             channel="${{ github.event.inputs.channel }}"
             input_version="${{ github.event.inputs.version }}"
-            input_beta_suffix="${{ github.event.inputs.beta_suffix }}"
 
             if [[ "$channel" == "beta" ]]; then
               if [[ -z "$input_version" ]]; then
@@ -146,35 +133,22 @@ jobs:
                 base_tag="$input_version"
               fi
 
-              if [[ -z "$input_beta_suffix" ]]; then
-                if [[ -z "$input_version" ]]; then
-                  beta_suffix="${{ steps.beta_version.outputs.next_beta_suffix }}"
-                else
-                  latest_manual_suffix="$(git tag -l "v${base_tag}-beta.*" | sed -E 's/.*-beta\.([0-9]+)$/\1/' | sort -n | tail -n 1)"
-                  if [[ -z "$latest_manual_suffix" ]]; then
-                    beta_suffix="1"
-                  else
-                    beta_suffix="$((10#${latest_manual_suffix} + 1))"
-                  fi
-                fi
-              else
-                beta_suffix="$input_beta_suffix"
-              fi
-
               pre_release="true"
               release_mode="manual_beta"
               release_channel="Beta"
-              release_tag="v${base_tag}-beta.${beta_suffix}"
-              release_name="MediaInfoKeeper v${base_tag}-beta.${beta_suffix}"
-              package_version="${base_tag}-beta.${beta_suffix}"
+              release_tag="beta"
+              assembly_release_tag="v${base_tag}-beta"
+              release_name="MediaInfoKeeper v${base_tag}-beta"
+              package_version="${base_tag}-beta"
               assembly_version="$base_tag"
               file_version="$base_tag"
             else
               pre_release="false"
-              release_mode="manual_stable_replace"
+              release_mode="manual_stable"
               release_channel="Stable"
-              release_tag=""
-              release_name=""
+              release_tag="v${app_version}"
+              assembly_release_tag="v${app_version}"
+              release_name="MediaInfoKeeper v${app_version}"
               package_version="${app_version}"
               assembly_version="${app_version}"
               file_version="${app_version}"
@@ -187,19 +161,20 @@ jobs:
               release_mode="push_stable"
               release_channel="Stable"
               release_tag="v${app_version}"
+              assembly_release_tag="v${app_version}"
               release_name="MediaInfoKeeper v${app_version}"
               package_version="${app_version}"
               assembly_version="${app_version}"
               file_version="${app_version}"
             else
               base_tag="${{ steps.beta_version.outputs.next_beta_version }}"
-              beta_suffix="${{ steps.beta_version.outputs.next_beta_suffix }}"
               pre_release="true"
               release_mode="push_beta"
               release_channel="Beta"
-              release_tag="v${base_tag}-beta.${beta_suffix}"
-              release_name="MediaInfoKeeper v${base_tag}-beta.${beta_suffix}"
-              package_version="${base_tag}-beta.${beta_suffix}"
+              release_tag="beta"
+              assembly_release_tag="v${base_tag}-beta"
+              release_name="MediaInfoKeeper v${base_tag}-beta"
+              package_version="${base_tag}-beta"
               assembly_version="${base_tag}"
               file_version="${base_tag}"
             fi
@@ -209,38 +184,12 @@ jobs:
           echo "release_channel=$release_channel" >> $GITHUB_ENV
           echo "pre_release=$pre_release" >> $GITHUB_ENV
           echo "release_tag=$release_tag" >> $GITHUB_ENV
+          echo "assembly_release_tag=$assembly_release_tag" >> $GITHUB_ENV
           echo "release_name=$release_name" >> $GITHUB_ENV
           echo "package_version=$package_version" >> $GITHUB_ENV
           echo "assembly_version=$assembly_version" >> $GITHUB_ENV
           echo "file_version=$file_version" >> $GITHUB_ENV
           echo "release_channel=$release_channel" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve latest stable release
-        if: env.release_mode == 'manual_stable_replace'
-        id: latest_stable_release
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const releases = await github.paginate(github.rest.repos.listReleases, {
-              owner,
-              repo,
-              per_page: 100,
-            });
-            const latestStable = releases.find((release) => !release.draft && !release.prerelease);
-            if (!latestStable) {
-              core.setFailed("No stable release found to replace.");
-              return;
-            }
-            core.setOutput("tag_name", latestStable.tag_name);
-            core.setOutput("release_name", latestStable.name || latestStable.tag_name);
-
-      - name: Finalize release metadata
-        if: env.release_mode == 'manual_stable_replace'
-        shell: bash
-        run: |
-          echo "release_tag=${{ steps.latest_stable_release.outputs.tag_name }}" >> $GITHUB_ENV
-          echo "release_name=${{ steps.latest_stable_release.outputs.release_name }}" >> $GITHUB_ENV
 
       - name: Install ilrepack tool
         run: dotnet tool install -g dotnet-ilrepack --version 2.0.44
@@ -268,7 +217,7 @@ jobs:
               "/p:FileVersion=${{ env.file_version }}"
               "/p:Version=${{ env.package_version }}"
               "/p:InformationalVersion=${{ env.package_version }}"
-              "/p:ReleaseTag=${{ env.release_tag }}"
+              "/p:ReleaseTag=${{ env.assembly_release_tag }}"
               "/p:TokenizerBundle=$bundle"
             )
 
@@ -334,6 +283,15 @@ jobs:
 
           echo "release_body_path=$body_file" >> "$GITHUB_OUTPUT"
 
+      - name: Move rolling beta tag
+        if: env.pre_release == 'true'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f beta "$GITHUB_SHA"
+          git push origin refs/tags/beta --force
+
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
         with:
@@ -346,9 +304,3 @@ jobs:
           generate_release_notes: false
           files: Build/release-assets/*.dll
 
-  cleanup_prereleases_after_stable:
-    needs: build
-    if: needs.build.result == 'success' && needs.build.outputs.release_channel == 'Stable'
-    uses: ./.github/workflows/cleanup-prereleases-after-stable.yml
-    permissions:
-      contents: write
