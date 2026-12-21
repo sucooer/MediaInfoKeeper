@@ -284,7 +284,7 @@ jobs:
           echo "release_body_path=$body_file" >> "$GITHUB_OUTPUT"
 
       - name: Move rolling beta tag
-        if: env.pre_release == 'true'
+        if: env.pre_release == 'true' || env.release_channel == 'Stable'
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
@@ -301,6 +301,34 @@ jobs:
           body_path: ${{ steps.release_body.outputs.release_body_path }}
           overwrite_files: true
           prerelease: ${{ env.pre_release }}
+          generate_release_notes: false
+          files: Build/release-assets/*.dll
+
+      # Stable releases also refresh the rolling beta with the same assets,
+      # so beta never lags behind the latest stable code. Beta is never deleted.
+      - name: Generate beta sync release body
+        id: beta_sync_body
+        if: env.release_channel == 'Stable'
+        shell: bash
+        run: |
+          body_file="$RUNNER_TEMP/beta_sync_body.md"
+          {
+            echo "Release channel: \`Beta\`"
+            echo
+            echo "Synced with stable release \`v${app_version}\` (same code and assets)."
+          } > "$body_file"
+          echo "beta_sync_body_path=$body_file" >> "$GITHUB_OUTPUT"
+
+      - name: Sync rolling beta with stable assets
+        if: env.release_channel == 'Stable'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MediaInfoKeeper v${{ env.app_version }}-beta
+          tag_name: beta
+          target_commitish: ${{ github.sha }}
+          body_path: ${{ steps.beta_sync_body.outputs.beta_sync_body_path }}
+          overwrite_files: true
+          prerelease: true
           generate_release_notes: false
           files: Build/release-assets/*.dll
 
