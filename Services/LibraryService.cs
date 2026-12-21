@@ -252,7 +252,8 @@ namespace MediaInfoKeeper.Services {
                 }
 
                 if (item is Video video) {
-                    if (video.ExtraType == null && known.Add(video.InternalId)) targets.Add(video);
+                    // 用户显式选中的条目（含 disc2 等 ExtraType 子条目）也允许提取。
+                    if (known.Add(video.InternalId)) targets.Add(video);
 
                     continue;
                 }

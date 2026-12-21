@@ -33,8 +33,11 @@ namespace MediaInfoKeeper.Patch {
      */
     internal static class IsoFfprobeRouting {
         public static bool LooksLikeIsoPath(string path) {
-            return !string.IsNullOrWhiteSpace(path) &&
-                   path.EndsWith(".iso", StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            // OpenList 直链带 ?sign=... 查询串，判定前剥离 query/fragment。
+            var end = path.IndexOfAny(new[] { '?', '#' });
+            var clean = end >= 0 ? path.Substring(0, end) : path;
+            return clean.EndsWith(".iso", StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -57,38 +60,51 @@ namespace MediaInfoKeeper.Patch {
             try {
                 var embyProvidersAssembly = Assembly.Load("Emby.Providers");
                 var mediaBrowserModelAssembly = Assembly.Load("MediaBrowser.Model");
-                var ffProbeProviderType = embyProvidersAssembly?.GetType("Emby.Providers.MediaInfo.FFProbeProvider");
+                // Emby 4.10 起 IsSupported 从 FFProbeProvider 挪到 FFProbeVideoInfo，两个位置都解析并补丁。
+                var candidateTypeNames = new[] {
+                    "Emby.Providers.MediaInfo.FFProbeProvider",
+                    "Emby.Providers.MediaInfo.FFProbeVideoInfo"
+                };
                 var mediaProtocolType =
                     mediaBrowserModelAssembly?.GetType("MediaBrowser.Model.MediaInfo.MediaProtocol");
 
-                if (ffProbeProviderType == null || mediaProtocolType == null) {
+                if (mediaProtocolType == null) {
                     PatchLog.InitFailed(logger, nameof(IsoProbeSupport), "关键运行时类型缺失");
                     return;
                 }
 
-                isSupportedMethod = PatchMethodResolver.Resolve(
-                    ffProbeProviderType,
-                    embyProvidersAssembly.GetName().Version,
-                    new MethodSignatureProfile {
-                        Name = "ffprobeprovider-issupported-exact",
-                        MethodName = "IsSupported",
-                        BindingFlags = BindingFlags.Static | BindingFlags.Public,
-                        ParameterTypes = new[] { typeof(string), mediaProtocolType },
-                        ReturnType = typeof(bool)
-                    },
-                    logger,
-                    "IsoProbeSupport.FFProbeProvider.IsSupported");
+                var resolvedMethods = new List<MethodInfo>();
+                foreach (var typeName in candidateTypeNames) {
+                    var candidateType = embyProvidersAssembly?.GetType(typeName);
+                    if (candidateType == null) continue;
+                    var method = PatchMethodResolver.Resolve(
+                        candidateType,
+                        embyProvidersAssembly.GetName().Version,
+                        new MethodSignatureProfile {
+                            Name = "ffprobe-issupported-exact",
+                            MethodName = "IsSupported",
+                            BindingFlags = BindingFlags.Static | BindingFlags.Public,
+                            ParameterTypes = new[] { typeof(string), mediaProtocolType },
+                            ReturnType = typeof(bool)
+                        },
+                        logger,
+                        "IsoProbeSupport." + candidateType.Name + ".IsSupported");
+                    if (method != null) resolvedMethods.Add(method);
+                }
 
-                if (isSupportedMethod == null) {
+                if (resolvedMethods.Count == 0) {
                     PatchLog.InitFailed(logger, nameof(IsoProbeSupport), "未命中 IsSupported");
                     return;
                 }
 
+                isSupportedMethod = resolvedMethods[0];
                 harmony = new Harmony("mediainfokeeper.iso-probe-support");
-                PatchLog.Patched(logger, nameof(IsoProbeSupport), isSupportedMethod);
-                harmony.Patch(
-                    isSupportedMethod,
-                    postfix: new HarmonyMethod(typeof(IsoProbeSupport), nameof(IsSupportedPostfix)));
+                foreach (var method in resolvedMethods) {
+                    PatchLog.Patched(logger, nameof(IsoProbeSupport), method);
+                    harmony.Patch(
+                        method,
+                        postfix: new HarmonyMethod(typeof(IsoProbeSupport), nameof(IsSupportedPostfix)));
+                }
             }
             catch (Exception ex) {
                 PatchLog.InitFailed(logger, nameof(IsoProbeSupport), ex.Message);
