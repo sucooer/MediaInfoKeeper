@@ -115,6 +115,11 @@ namespace MediaInfoKeeper.Services {
             }
         }
 
+        /// <summary>
+        ///     统一提取出口：入库、快捷菜单、Emby 刷新队列、浏览详情等所有入口都经
+        ///     MediaInfoRunner 进入这里。失败在此记录（去重累计），成功在此移除记录；
+        ///     取消不记录，异常记录后原样抛出由 runner 处理。
+        /// </summary>
         internal async Task<bool> ExtractMediaInfoAsync(
             BaseItem item,
             string source,
@@ -124,33 +129,53 @@ namespace MediaInfoKeeper.Services {
 
             var displayName = item.FileName ?? item.Path ?? item.Name;
             var maxAttempts = Math.Max(1, Plugin.Instance.Options.MediaInfo.ExtractMediaInfoAttemptCount);
+            string lastReason = null;
 
-            for (var attempt = 1; attempt <= maxAttempts; attempt++) {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (HasRequiredMediaInfo(item, requiredStreamTypes)) {
-                    logger.Info($"{source} 提取媒体信息队列出队 已存在媒体流: {displayName}");
-                    return true;
+            try {
+                for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (HasRequiredMediaInfo(item, requiredStreamTypes)) {
+                        logger.Info($"{source} 提取媒体信息队列出队 已存在媒体流: {displayName}");
+                        ExtractFailureStore.RecordSuccess(item);
+                        return true;
+                    }
+
+                    var (result, reason) = await ExtractMediaInfoOnceAsync(
+                            item,
+                            source,
+                            displayName,
+                            attempt,
+                            maxAttempts,
+                            requiredStreamTypes,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (result == MediaInfoExtractionAttemptResult.Succeeded) {
+                        ExtractFailureStore.RecordSuccess(item);
+                        return true;
+                    }
+
+                    lastReason = reason;
+                    if (result == MediaInfoExtractionAttemptResult.NotRetryable) {
+                        ExtractFailureStore.RecordFailure(item, source, reason);
+                        return false;
+                    }
                 }
-
-                var result = await ExtractMediaInfoOnceAsync(
-                        item,
-                        source,
-                        displayName,
-                        attempt,
-                        maxAttempts,
-                        requiredStreamTypes,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (result == MediaInfoExtractionAttemptResult.Succeeded) return true;
-
-                if (result == MediaInfoExtractionAttemptResult.NotRetryable) return false;
+            }
+            catch (OperationCanceledException) {
+                throw;
+            }
+            catch (Exception ex) {
+                ExtractFailureStore.RecordFailure(item, source, $"提取异常：{ex.Message}");
+                throw;
             }
 
+            ExtractFailureStore.RecordFailure(item, source,
+                maxAttempts > 1 ? $"{lastReason}（已尝试 {maxAttempts} 次）" : lastReason);
             return false;
         }
 
-        private async Task<MediaInfoExtractionAttemptResult> ExtractMediaInfoOnceAsync(
+        private async Task<(MediaInfoExtractionAttemptResult Result, string Reason)> ExtractMediaInfoOnceAsync(
             BaseItem item,
             string source,
             string displayName,
@@ -158,13 +183,15 @@ namespace MediaInfoKeeper.Services {
             int maxAttempts,
             MediaStreamType[] requiredStreamTypes,
             CancellationToken cancellationToken) {
-            if (!(item is Video) && !(item is Audio)) return MediaInfoExtractionAttemptResult.NotRetryable;
+            if (!(item is Video) && !(item is Audio))
+                return (MediaInfoExtractionAttemptResult.NotRetryable, "条目非音视频，无法提取");
 
-            using (FfProcessGuard.Allow()) {
+            using (FfProcessGuard.Allow())
+            using (var errorCapture = FfProcessGuard.BeginErrorCapture()) {
                 var filePath = item.Path;
                 if (string.IsNullOrEmpty(filePath)) {
                     logger.Info($"{source} 提取媒体信息跳过 无路径: {displayName}");
-                    return MediaInfoExtractionAttemptResult.NotRetryable;
+                    return (MediaInfoExtractionAttemptResult.NotRetryable, "条目无文件路径，无法提取");
                 }
 
                 var refreshOptions = GetMediaInfoRefreshOptions();
@@ -172,7 +199,7 @@ namespace MediaInfoKeeper.Services {
 
                 if (IsMissingLocalFile(filePath, directoryService)) {
                     logger.Info($"{source} 提取媒体信息跳过 文件不存在: {displayName}");
-                    return MediaInfoExtractionAttemptResult.NotRetryable;
+                    return (MediaInfoExtractionAttemptResult.NotRetryable, "媒体文件不存在");
                 }
 
                 var deserializeResult = RestorePersistedMediaInfo(item);
@@ -181,7 +208,7 @@ namespace MediaInfoKeeper.Services {
                     deserializeResult == MediaInfoDocument.MediaInfoRestoreResult.AlreadyExists) {
                     if (HasRequiredMediaInfo(item, requiredStreamTypes)) {
                         logger.Info($"{source} 提取媒体信息队列出队 已存在媒体流: {displayName}");
-                        return MediaInfoExtractionAttemptResult.Succeeded;
+                        return (MediaInfoExtractionAttemptResult.Succeeded, null);
                     }
 
                     logger.Info($"{source} 提取媒体信息恢复后仍无媒体流，继续刷新: {displayName}");
@@ -197,10 +224,15 @@ namespace MediaInfoKeeper.Services {
                     .RefreshSingleItem(item, refreshOptions, collectionFolders, libraryOptions, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (!HasRequiredMediaInfo(item, requiredStreamTypes)) return MediaInfoExtractionAttemptResult.RetryableFailure;
+                if (!HasRequiredMediaInfo(item, requiredStreamTypes)) {
+                    var reason = !string.IsNullOrWhiteSpace(errorCapture.LastError)
+                        ? $"ffprobe 提取失败：{errorCapture.LastError}"
+                        : "提取后仍无音视频流（源文件可能损坏，或 ffprobe 未返回有效媒体信息）";
+                    return (MediaInfoExtractionAttemptResult.RetryableFailure, reason);
+                }
 
                 logger.Info($"{source} 提取成功: {displayName}");
-                return MediaInfoExtractionAttemptResult.Succeeded;
+                return (MediaInfoExtractionAttemptResult.Succeeded, null);
             }
         }
 

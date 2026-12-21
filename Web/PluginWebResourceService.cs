@@ -208,6 +208,34 @@ namespace MediaInfoKeeper.Web {
             return _clearIntroHandler.Handle(request);
         }
 
+        public ExtractFailuresResponse Get(ExtractFailuresRequest request) {
+            return BuildExtractFailuresResponse(0);
+        }
+
+        public ExtractFailuresResponse Post(ClearExtractFailuresRequest request) {
+            var cleared = ExtractFailureStore.Clear();
+            Plugin.Instance?.Logger.Info($"提取失败记录已通过 API 清空，共 {cleared} 条");
+            return BuildExtractFailuresResponse(cleared);
+        }
+
+        private static ExtractFailuresResponse BuildExtractFailuresResponse(int cleared) {
+            var records = ExtractFailureStore.GetAll();
+            return new ExtractFailuresResponse {
+                Count = records.Count,
+                Cleared = cleared,
+                Entries = records.Select(record => new ExtractFailureEntry {
+                    InternalId = record.InternalId,
+                    Name = record.Name,
+                    Path = record.Path,
+                    Source = record.Source,
+                    Reason = record.Reason,
+                    FailureCount = record.FailureCount,
+                    FirstFailedAt = ConfiguredDateTime.ToConfiguredOffset(record.FirstFailedAt).ToString("O"),
+                    LastFailedAt = ConfiguredDateTime.ToConfiguredOffset(record.LastFailedAt).ToString("O")
+                }).ToArray()
+            };
+        }
+
         public DebugMediaInfoResponse Get(DebugMediaInfoRequest request) {
             if (request == null || request.InternalId <= 0)
                 return new DebugMediaInfoResponse {

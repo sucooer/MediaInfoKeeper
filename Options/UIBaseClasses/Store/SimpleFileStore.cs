@@ -44,7 +44,9 @@ namespace MediaInfoKeeper.Options.UIBaseClasses.Store {
             "ProxyLatencyStatus",
             "ShowProxyLatencyStatus",
             "TmdbReplacementStatus",
-            "ShowTmdbReplacementStatus"
+            "ShowTmdbReplacementStatus",
+            "ExtractFailureEntries",
+            "ClearExtractFailuresButton"
         };
 
         private readonly IFileSystem fileSystem;

@@ -91,6 +91,16 @@ namespace MediaInfoKeeper.Web {
         public string[] Ids { get; set; }
     }
 
+    [Route("/MediaInfoKeeper/ExtractFailures", "GET")]
+    [Authenticated(Roles = "Admin")]
+    public class ExtractFailuresRequest : IReturn<ExtractFailuresResponse> {
+    }
+
+    [Route("/MediaInfoKeeper/ExtractFailures/Clear", "POST")]
+    [Authenticated(Roles = "Admin")]
+    public class ClearExtractFailuresRequest : IReturn<ExtractFailuresResponse> {
+    }
+
     [Route("/MediaInfoKeeper/Items/DebugMediaInfo", "GET")]
     [Authenticated(Roles = "Admin")]
     public class DebugMediaInfoRequest : IReturn<DebugMediaInfoResponse> {
@@ -109,6 +119,32 @@ namespace MediaInfoKeeper.Web {
         public int Skipped { get; set; }
 
         public string Message { get; set; }
+    }
+
+    public class ExtractFailuresResponse {
+        public int Count { get; set; }
+
+        public int Cleared { get; set; }
+
+        public ExtractFailureEntry[] Entries { get; set; }
+    }
+
+    public class ExtractFailureEntry {
+        public long InternalId { get; set; }
+
+        public string Name { get; set; }
+
+        public string Path { get; set; }
+
+        public string Source { get; set; }
+
+        public string Reason { get; set; }
+
+        public int FailureCount { get; set; }
+
+        public string FirstFailedAt { get; set; }
+
+        public string LastFailedAt { get; set; }
     }
 
     public class DebugMediaInfoResponse {

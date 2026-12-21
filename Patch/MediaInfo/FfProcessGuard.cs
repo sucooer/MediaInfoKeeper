@@ -16,6 +16,7 @@ namespace MediaInfoKeeper.Patch {
     /// </summary>
     public static class FfProcessGuard {
         private static readonly AsyncLocal<ScopeFrame> CurrentScope = new();
+        private static readonly AsyncLocal<ErrorCapture> CurrentErrorCapture = new();
         private static Harmony harmony;
         private static MethodInfo runFfProcess;
         private static MethodInfo diagnosticsRunFfProcess;
@@ -113,6 +114,39 @@ namespace MediaInfoKeeper.Patch {
             var handle = new AllowanceHandle(context);
             CurrentScope.Value = new ScopeFrame(handle, previous);
             return handle;
+        }
+
+        /// <summary>
+        ///     捕获当前异步上下文内 ffprobe/ffmpeg 的错误输出（最后一行），
+        ///     供提取失败记录展示真实原因。持有对象跨 await 共享，释放后恢复上一层。
+        /// </summary>
+        public static ErrorCapture BeginErrorCapture() {
+            var capture = new ErrorCapture(CurrentErrorCapture.Value);
+            CurrentErrorCapture.Value = capture;
+            return capture;
+        }
+
+        public sealed class ErrorCapture : IDisposable {
+            private readonly ErrorCapture previous;
+
+            internal ErrorCapture(ErrorCapture previous) {
+                this.previous = previous;
+            }
+
+            public string LastError { get; internal set; }
+
+            public void Dispose() {
+                if (ReferenceEquals(CurrentErrorCapture.Value, this)) CurrentErrorCapture.Value = previous;
+            }
+        }
+
+        private static void CaptureError(string message) {
+            var capture = CurrentErrorCapture.Value;
+            if (capture == null || string.IsNullOrWhiteSpace(message)) return;
+
+            // 去掉签名直链的查询串，避免把 sign 等凭证持久化到失败记录。
+            var text = Regex.Replace(message.Trim(), @"(https?://[^\s?]+)\?[^\s]*", "$1");
+            capture.LastError = text.Length > 500 ? text.Substring(0, 500) : text;
         }
 
         public static bool HasExplicitAllowance() {
@@ -463,9 +497,20 @@ namespace MediaInfoKeeper.Patch {
                     var lines = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                     if (lines.Length > 0) {
                         var message = lines[lines.Length - 1].Trim();
-                        if (!string.IsNullOrEmpty(message)) logger.Error("ffprobe/ffmpeg 错误: " + message);
+                        if (!string.IsNullOrEmpty(message)) {
+                            logger.Error("ffprobe/ffmpeg 错误: " + message);
+                            CaptureError(message);
+                        }
                     }
                 }
+            }
+
+            var processExitCode = exitCode?.GetValue(result);
+            // int? 有值时装箱为 int，无值时为 null。
+            var processFailed = processExitCode is int failedCode && failedCode != 0;
+            if (processFailed && !string.IsNullOrWhiteSpace(stderr)) {
+                var errorLines = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                if (errorLines.Length > 0) CaptureError(errorLines[errorLines.Length - 1]);
             }
 
             if (shouldPersistAfterSuccess) {

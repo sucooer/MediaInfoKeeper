@@ -147,6 +147,7 @@ namespace MediaInfoKeeper.Services {
                     }
 
                     if (Plugin.MediaInfoService.HasMediaInfo(latest)) {
+                        ExtractFailureStore.RecordSuccess(latest);
                         Plugin.MediaSourceInfoStore?.OverWriteToFile(latest);
                         if (latest is Audio audio) Plugin.EmbeddedInfoStore?.OverWriteToFile(audio);
                         return;
