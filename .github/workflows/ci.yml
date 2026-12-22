@@ -116,7 +116,19 @@ jobs:
 
           next_beta_version="$(increment_version "$app_version")"
 
+          # Beta builds carry a distinguishable, monotonically increasing
+          # version: display v{next}-beta.{run}, assembly revision
+          # {next_revision}*1000+{run} (e.g. 1.7.6.7-beta.19 / 1.7.6.7019).
+          beta_build="${{ github.run_number }}"
+          IFS='.' read -r b_major b_minor b_build b_revision <<< "$next_beta_version"
+          beta_assembly_version="${b_major}.${b_minor}.${b_build}.$((10#$b_revision * 1000 + beta_build))"
+          beta_display_version="${next_beta_version}-beta.${beta_build}"
+
           echo "next_beta_version=$next_beta_version" >> "$GITHUB_OUTPUT"
+          echo "next_beta_version=$next_beta_version" >> "$GITHUB_ENV"
+          echo "beta_build=$beta_build" >> "$GITHUB_ENV"
+          echo "beta_assembly_version=$beta_assembly_version" >> "$GITHUB_ENV"
+          echo "beta_display_version=$beta_display_version" >> "$GITHUB_ENV"
 
       - name: Resolve release metadata
         id: release_metadata
@@ -137,11 +149,13 @@ jobs:
               release_mode="manual_beta"
               release_channel="Beta"
               release_tag="beta"
-              assembly_release_tag="v${base_tag}-beta"
-              release_name="MediaInfoKeeper v${base_tag}-beta"
-              package_version="${base_tag}-beta"
-              assembly_version="$base_tag"
-              file_version="$base_tag"
+              IFS='.' read -r m_major m_minor m_build m_revision <<< "$base_tag"
+              beta_assembly="${m_major}.${m_minor}.${m_build}.$((10#${m_revision:-0} * 1000 + ${{ github.run_number }}))"
+              assembly_release_tag="v${base_tag}-beta.${{ github.run_number }}"
+              release_name="MediaInfoKeeper v${base_tag}-beta.${{ github.run_number }}"
+              package_version="${base_tag}-beta.${{ github.run_number }}"
+              assembly_version="$beta_assembly"
+              file_version="$beta_assembly"
             else
               pre_release="false"
               release_mode="manual_stable"
@@ -172,11 +186,11 @@ jobs:
               release_mode="push_beta"
               release_channel="Beta"
               release_tag="beta"
-              assembly_release_tag="v${base_tag}-beta"
-              release_name="MediaInfoKeeper v${base_tag}-beta"
-              package_version="${base_tag}-beta"
-              assembly_version="${base_tag}"
-              file_version="${base_tag}"
+              assembly_release_tag="v${beta_display_version}"
+              release_name="MediaInfoKeeper v${beta_display_version}"
+              package_version="${beta_display_version}"
+              assembly_version="${beta_assembly_version}"
+              file_version="${beta_assembly_version}"
             fi
           fi
 
@@ -204,6 +218,11 @@ jobs:
             local rid="$2"
             local asset_name="$3"
             local target_framework="$4"
+            local out_dir="${5:-Build/release-assets}"
+            local bv_assembly="${BV_ASSEMBLY:-${{ env.assembly_version }}}"
+            local bv_file="${BV_FILE:-${{ env.file_version }}}"
+            local bv_package="${BV_PACKAGE:-${{ env.package_version }}}"
+            local bv_tag="${BV_TAG:-${{ env.assembly_release_tag }}}"
 
             echo "Building $asset_name (bundle=$bundle rid=${rid:-full} tfm=$target_framework)"
 
@@ -213,11 +232,11 @@ jobs:
               "--no-restore"
               "-t:Rebuild"
               "-f" "$target_framework"
-              "/p:AssemblyVersion=${{ env.assembly_version }}"
-              "/p:FileVersion=${{ env.file_version }}"
-              "/p:Version=${{ env.package_version }}"
-              "/p:InformationalVersion=${{ env.package_version }}"
-              "/p:ReleaseTag=${{ env.assembly_release_tag }}"
+              "/p:AssemblyVersion=$bv_assembly"
+              "/p:FileVersion=$bv_file"
+              "/p:Version=$bv_package"
+              "/p:InformationalVersion=$bv_package"
+              "/p:ReleaseTag=$bv_tag"
               "/p:TokenizerBundle=$bundle"
             )
 
@@ -226,7 +245,8 @@ jobs:
             fi
 
             dotnet "${args[@]}"
-            cp "Build/bin/Release/$target_framework/MediaInfoKeeper.dll" "Build/release-assets/$asset_name"
+            mkdir -p "$out_dir"
+            cp "Build/bin/Release/$target_framework/MediaInfoKeeper.dll" "$out_dir/$asset_name"
           }
 
           build_asset "single-rid" "win-x64" "MediaInfoKeeper.win-x64.dll" "net8.0"
@@ -236,6 +256,22 @@ jobs:
           build_asset "single-rid" "osx-x64" "MediaInfoKeeper.osx-x64.dll" "net6.0"
           build_asset "single-rid" "osx-arm64" "MediaInfoKeeper.osx-arm64.dll" "net6.0"
           build_asset "full" "" "MediaInfoKeeper.dll" "net8.0"
+
+          # Stable syncs rolling beta too, but beta must carry the NEXT
+          # version (never the stable version) in name and assembly.
+          if [[ "${{ env.release_channel }}" == "Stable" ]]; then
+            export BV_ASSEMBLY="${{ env.beta_assembly_version }}"
+            export BV_FILE="${{ env.beta_assembly_version }}"
+            export BV_PACKAGE="${{ env.beta_display_version }}"
+            export BV_TAG="v${{ env.beta_display_version }}"
+            build_asset "single-rid" "win-x64" "MediaInfoKeeper.win-x64.dll" "net8.0" "Build/beta-assets"
+            build_asset "single-rid" "win-arm64" "MediaInfoKeeper.win-arm64.dll" "net8.0" "Build/beta-assets"
+            build_asset "single-rid" "linux-x64" "MediaInfoKeeper.linux-x64.dll" "net8.0" "Build/beta-assets"
+            build_asset "single-rid" "linux-arm64" "MediaInfoKeeper.linux-arm64.dll" "net8.0" "Build/beta-assets"
+            build_asset "single-rid" "osx-x64" "MediaInfoKeeper.osx-x64.dll" "net6.0" "Build/beta-assets"
+            build_asset "single-rid" "osx-arm64" "MediaInfoKeeper.osx-arm64.dll" "net6.0" "Build/beta-assets"
+            build_asset "full" "" "MediaInfoKeeper.dll" "net8.0" "Build/beta-assets"
+          fi
 
       - name: Generate release body from tag history
         id: release_body
@@ -315,7 +351,7 @@ jobs:
           {
             echo "Release channel: \`Beta\`"
             echo
-            echo "Synced with stable release \`v${app_version}\` (same code and assets)."
+            echo "Synced with stable release \`v${app_version}\` (same code, beta version \`v${beta_display_version}\`)."
           } > "$body_file"
           echo "beta_sync_body_path=$body_file" >> "$GITHUB_OUTPUT"
 
@@ -323,12 +359,12 @@ jobs:
         if: env.release_channel == 'Stable'
         uses: softprops/action-gh-release@v2
         with:
-          name: MediaInfoKeeper v${{ env.app_version }}-beta
+          name: MediaInfoKeeper v${{ env.beta_display_version }}
           tag_name: beta
           target_commitish: ${{ github.sha }}
           body_path: ${{ steps.beta_sync_body.outputs.beta_sync_body_path }}
           overwrite_files: true
           prerelease: true
           generate_release_notes: false
-          files: Build/release-assets/*.dll
+          files: Build/beta-assets/*.dll
 
