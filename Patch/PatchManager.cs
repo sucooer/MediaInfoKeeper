@@ -142,14 +142,6 @@ namespace MediaInfoKeeper.Patch {
             });
 
             registrations.Add(new PatchRegistration {
-                Name = "FFProbeHasChanged",
-                Initialize = _ => FFProbeHasChanged.Initialize(logger, true),
-                Configure = options => FFProbeHasChanged.Configure(IsPluginEnabled(options)),
-                IsEnabled = options => IsPluginEnabled(options),
-                IsReady = () => FFProbeHasChanged.IsReady
-            });
-
-            registrations.Add(new PatchRegistration {
                 Name = "IsoProbeInput",
                 Initialize = _ => IsoProbeInput.Initialize(logger, true),
                 Configure = _ => IsoProbeInput.Configure(true),
@@ -248,9 +240,12 @@ namespace MediaInfoKeeper.Patch {
 
             registrations.Add(new PatchRegistration {
                 Name = "TmdbPersonUpdate",
-                Initialize = _ => TmdbPersonUpdate.Initialize(logger, true),
-                Configure = _ => TmdbPersonUpdate.Configure(true),
-                IsEnabled = _ => true,
+                Initialize = options => TmdbPersonUpdate.Initialize(
+                    logger,
+                    IsPluginEnabled(options) && options.MetaData.EnableTmdbPersonUpdate),
+                Configure = options =>
+                    TmdbPersonUpdate.Configure(IsPluginEnabled(options) && options.MetaData.EnableTmdbPersonUpdate),
+                IsEnabled = options => IsPluginEnabled(options) && options.MetaData.EnableTmdbPersonUpdate,
                 IsReady = () => TmdbPersonUpdate.IsReady
             });
 

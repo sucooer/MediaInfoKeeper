@@ -186,7 +186,7 @@ namespace MediaInfoKeeper.Services {
             if (!(item is Video) && !(item is Audio))
                 return (MediaInfoExtractionAttemptResult.NotRetryable, "条目非音视频，无法提取");
 
-            using (FfProcessGuard.Allow())
+            using (FfProcessGuard.AllowExtraction(item.InternalId))
             using (var errorCapture = FfProcessGuard.BeginErrorCapture()) {
                 var filePath = item.Path;
                 if (string.IsNullOrEmpty(filePath)) {
@@ -211,24 +211,43 @@ namespace MediaInfoKeeper.Services {
                         return (MediaInfoExtractionAttemptResult.Succeeded, null);
                     }
 
-                    logger.Info($"{source} 提取媒体信息恢复后仍无媒体流，继续刷新: {displayName}");
+                    logger.Info($"{source} 提取媒体信息恢复后仍无所需媒体流，继续提取: {displayName}");
                 }
 
                 var startAttemptSuffix =
                     maxAttempts > 1 && attempt > 1 ? $" 第 {attempt}/{maxAttempts} 次" : string.Empty;
                 logger.Info($"{source} 提取开始{startAttemptSuffix}: {displayName}");
 
-                var collectionFolders = Plugin.LibraryManager.GetCollectionFolders(item).Cast<BaseItem>().ToArray();
-                var libraryOptions = Plugin.LibraryManager.GetLibraryOptions(item);
-                await Plugin.ProviderManager
-                    .RefreshSingleItem(item, refreshOptions, collectionFolders, libraryOptions, cancellationToken)
-                    .ConfigureAwait(false);
+                var options = new CustomMetadataProviderOptions {
+                    MetadataRefreshOptions = refreshOptions,
+                    CollectionFolders = libraryManager.GetCollectionFolders(item).Cast<BaseItem>().ToArray(),
+                    LibraryOptions = libraryManager.GetLibraryOptions(item)
+                };
+                var provider = Plugin.ProviderManager.GetEnabledMetadataProviders(item, options.LibraryOptions)
+                    .FirstOrDefault(p => p.GetType().FullName == "Emby.Providers.MediaInfo.FFProbeProvider");
+                if (provider == null) {
+                    logger.Warn($"{source} 未找到已启用的 FFProbeProvider: {displayName}");
+                    return MediaInfoExtractionAttemptResult.NotRetryable;
+                }
+
+                if (!await FFProbeProviderService.ExtractAsync(provider, item, options, cancellationToken)
+                        .ConfigureAwait(false))
+                    return MediaInfoExtractionAttemptResult.RetryableFailure;
 
                 if (!HasRequiredMediaInfo(item, requiredStreamTypes)) {
                     var reason = !string.IsNullOrWhiteSpace(errorCapture.LastError)
                         ? $"ffprobe 提取失败：{errorCapture.LastError}"
                         : "提取后仍无音视频流（源文件可能损坏，或 ffprobe 未返回有效媒体信息）";
                     return (MediaInfoExtractionAttemptResult.RetryableFailure, reason);
+                }
+
+                try {
+                    Plugin.MediaSourceInfoStore.OverWriteToFile(item);
+                    if (item is Audio) Plugin.EmbeddedInfoStore.OverWriteToFile(item);
+                }
+                catch (Exception ex) {
+                    logger.Error($"{source} 媒体信息已保存，但同步 JSON 失败: {displayName} {ex.Message}");
+                    logger.Debug(ex.StackTrace);
                 }
 
                 logger.Info($"{source} 提取成功: {displayName}");

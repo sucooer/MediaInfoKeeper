@@ -93,7 +93,7 @@ namespace MediaInfoKeeper.ScheduledTask {
                 var updateChannel = string.IsNullOrWhiteSpace(updatePluginOptions?.UpdateChannel)
                     ? GitHubOptions.UpdateChannelOption.Stable.ToString()
                     : updatePluginOptions.UpdateChannel;
-                var currentVersionText = GetCurrentVersion();
+                var currentVersionText = Plugin.CurrentVersion;
                 var embyVersion = Plugin.Instance?.AppHost?.ApplicationVersion ?? new Version(0, 0, 0, 0);
 
                 logger.Info(
@@ -102,13 +102,16 @@ namespace MediaInfoKeeper.ScheduledTask {
                     embyVersion,
                     updateChannel);
 
-                var apiResult = Plugin.ReleaseInfoService.SelectCachedReleaseForChannel(updateChannel);
+                var forceUpdate = updatePluginOptions?.ForceUpdate == true;
+                var apiResult = forceUpdate ? null : Plugin.ReleaseInfoService.SelectCachedReleaseForChannel(updateChannel);
                 var cachedReleaseTag = GetReleaseTag(apiResult);
-                var shouldRefetchRelease = string.IsNullOrWhiteSpace(cachedReleaseTag) ||
+                var shouldRefetchRelease = forceUpdate || string.IsNullOrWhiteSpace(cachedReleaseTag) ||
                                            string.Equals(currentVersionText, cachedReleaseTag,
                                                StringComparison.OrdinalIgnoreCase);
                 if (shouldRefetchRelease) {
-                    logger.Info("缓存中没有明确的新版本，正在重新获取 GitHub Releases 以确认最新插件版本。");
+                    logger.Info(forceUpdate
+                        ? "已启用强制更新，正在重新获取所选频道的最新 Release。"
+                        : "缓存中没有明确的新版本，正在重新获取 GitHub Releases 以确认最新插件版本。");
                     apiResult = await Plugin.ReleaseInfoService
                         .RefreshAndSelectReleaseForChannelAsync(cancellationToken, updateChannel, githubToken)
                         .ConfigureAwait(false);
@@ -133,7 +136,7 @@ namespace MediaInfoKeeper.ScheduledTask {
                     minVersion?.ToString() ?? "*",
                     maxVersion?.ToString() ?? "*");
 
-                if (string.Equals(currentVersionText, latestReleaseTag, StringComparison.OrdinalIgnoreCase)) {
+                if (!forceUpdate && string.Equals(currentVersionText, latestReleaseTag, StringComparison.OrdinalIgnoreCase)) {
                     logger.Info("无需下载：已重新检查最新 Release，目标 Tag 与当前插件版本一致，tag={0}", latestReleaseTag);
                     await DisplayMessageAsync($"插件已是最新版本：{currentVersionText}").ConfigureAwait(false);
                     progress.Report(100);
@@ -428,24 +431,6 @@ namespace MediaInfoKeeper.ScheduledTask {
                 ? value.Substring(1)
                 : value;
             return Version.TryParse(normalized, out var version) ? version : null;
-        }
-
-        private static string GetCurrentVersion() {
-            var releaseTag = GetAssemblyReleaseTag(Assembly.GetExecutingAssembly());
-            if (!string.IsNullOrWhiteSpace(releaseTag)) return releaseTag;
-
-            var version = Assembly.GetExecutingAssembly().GetName().Version;
-            return version == null ? "0.0.0.0" : $"v{version.ToString(4)}";
-        }
-
-        private static string GetAssemblyReleaseTag(Assembly assembly) {
-            if (assembly == null) return null;
-
-            var releaseTagAttribute = assembly
-                .GetCustomAttributes<AssemblyMetadataAttribute>()
-                .FirstOrDefault(attr => string.Equals(attr.Key, "ReleaseTag", StringComparison.Ordinal));
-
-            return string.IsNullOrWhiteSpace(releaseTagAttribute?.Value) ? null : releaseTagAttribute.Value.Trim();
         }
 
         internal class PluginManifestInfo {
