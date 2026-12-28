@@ -157,13 +157,13 @@ namespace MediaInfoKeeper.Services {
                 updateChannel,
                 MainPageOptions.UpdateChannelOption.Beta.ToString(),
                 StringComparison.OrdinalIgnoreCase);
-            var candidates = releases?
-                .Where(r => r != null && !r.draft)
-                .OrderByDescending(r => GetReleaseSortTime(r?.published_at, r?.created_at))
-                .ToList() ?? new List<ReleaseInfo>();
-            return preferBeta
-                ? candidates.FirstOrDefault()
-                : candidates.FirstOrDefault(r => !r.prerelease);
+            var candidates = (releases ?? Enumerable.Empty<ReleaseInfo>())
+                .Where(r => r != null && !r.draft && (preferBeta || !r.prerelease))
+                .OrderByDescending(r => PluginVersionUtility.ExtractVersionLabel(r.name, r.tag_name),
+                    Comparer<string>.Create(PluginVersionUtility.CompareLabels))
+                .ThenByDescending(r => GetReleaseSortTime(r.published_at, r.created_at))
+                .ToList();
+            return candidates.FirstOrDefault();
         }
 
         private ReleaseHistoryInfo BuildReleaseHistoryInfo(
@@ -208,13 +208,17 @@ namespace MediaInfoKeeper.Services {
                     .ThenByDescending(r => r.Name ?? string.Empty, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                var latestRelease = preferBeta
-                    ? orderedReleases.FirstOrDefault()
-                    : orderedReleases.FirstOrDefault(r => !r.IsPrerelease);
+                // Rolling beta keeps its original published_at, so pick latest by
+                // comparable version within the channel, not by publish time.
+                var latestRelease = orderedReleases
+                    .Where(r => preferBeta || !r.IsPrerelease)
+                    .OrderByDescending(r => PluginVersionUtility.ExtractVersionLabel(r.Name, r.Tag),
+                        Comparer<string>.Create(PluginVersionUtility.CompareLabels))
+                    .ThenByDescending(r => r.SortTime)
+                    .FirstOrDefault();
                 if (latestRelease != null)
-                    latestVersion = !string.IsNullOrWhiteSpace(latestRelease.Tag) ? latestRelease.Tag.Trim()
-                        : !string.IsNullOrWhiteSpace(latestRelease.Name) ? latestRelease.Name.Trim()
-                        : "未知";
+                    latestVersion = PluginVersionUtility.ExtractVersionLabel(latestRelease.Name, latestRelease.Tag)
+                                    ?? "未知";
 
                 var sb = new StringBuilder();
                 foreach (var release in orderedReleases) {

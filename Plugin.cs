@@ -616,13 +616,13 @@ namespace MediaInfoKeeper {
             var caption = "版本信息";
 
             if (!string.IsNullOrWhiteSpace(normalizedCurrent) && !string.IsNullOrWhiteSpace(normalizedLatest)) {
-                if (string.Equals(normalizedCurrent, normalizedLatest, StringComparison.OrdinalIgnoreCase)) {
-                    status = ItemStatus.Succeeded;
-                    caption = "已是最新版本";
-                }
-                else {
+                if (PluginVersionUtility.IsStrictlyNewer(normalizedLatest, normalizedCurrent)) {
                     status = ItemStatus.Warning;
                     caption = "发现新版本";
+                }
+                else {
+                    status = ItemStatus.Succeeded;
+                    caption = "已是最新版本";
                 }
             }
 

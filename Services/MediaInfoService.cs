@@ -227,12 +227,12 @@ namespace MediaInfoKeeper.Services {
                     .FirstOrDefault(p => p.GetType().FullName == "Emby.Providers.MediaInfo.FFProbeProvider");
                 if (provider == null) {
                     logger.Warn($"{source} 未找到已启用的 FFProbeProvider: {displayName}");
-                    return MediaInfoExtractionAttemptResult.NotRetryable;
+                    return (MediaInfoExtractionAttemptResult.NotRetryable, "未找到已启用的 FFProbeProvider");
                 }
 
                 if (!await FFProbeProviderService.ExtractAsync(provider, item, options, cancellationToken)
                         .ConfigureAwait(false))
-                    return MediaInfoExtractionAttemptResult.RetryableFailure;
+                    return (MediaInfoExtractionAttemptResult.RetryableFailure, !string.IsNullOrWhiteSpace(errorCapture.LastError) ? $"ffprobe 提取失败：{errorCapture.LastError}" : "FFProbeProvider 提取失败");
 
                 if (!HasRequiredMediaInfo(item, requiredStreamTypes)) {
                     var reason = !string.IsNullOrWhiteSpace(errorCapture.LastError)

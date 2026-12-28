@@ -16,6 +16,7 @@ using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Serialization;
 using MediaBrowser.Model.Tasks;
+using MediaInfoKeeper.Common;
 using MediaInfoKeeper.Options;
 using MediaInfoKeeper.Services;
 
@@ -106,8 +107,8 @@ namespace MediaInfoKeeper.ScheduledTask {
                 var apiResult = forceUpdate ? null : Plugin.ReleaseInfoService.SelectCachedReleaseForChannel(updateChannel);
                 var cachedReleaseTag = GetReleaseTag(apiResult);
                 var shouldRefetchRelease = forceUpdate || string.IsNullOrWhiteSpace(cachedReleaseTag) ||
-                                           string.Equals(currentVersionText, cachedReleaseTag,
-                                               StringComparison.OrdinalIgnoreCase);
+                                           !PluginVersionUtility.IsStrictlyNewer(cachedReleaseTag,
+                                               currentVersionText);
                 if (shouldRefetchRelease) {
                     logger.Info(forceUpdate
                         ? "已启用强制更新，正在重新获取所选频道的最新 Release。"
@@ -136,8 +137,8 @@ namespace MediaInfoKeeper.ScheduledTask {
                     minVersion?.ToString() ?? "*",
                     maxVersion?.ToString() ?? "*");
 
-                if (!forceUpdate && string.Equals(currentVersionText, latestReleaseTag, StringComparison.OrdinalIgnoreCase)) {
-                    logger.Info("无需下载：已重新检查最新 Release，目标 Tag 与当前插件版本一致，tag={0}", latestReleaseTag);
+                if (!forceUpdate && !PluginVersionUtility.IsStrictlyNewer(latestReleaseTag, currentVersionText)) {
+                    logger.Info("无需下载：目标版本不高于当前插件版本，当前={0}，目标={1}", currentVersionText, latestReleaseTag);
                     await DisplayMessageAsync($"插件已是最新版本：{currentVersionText}").ConfigureAwait(false);
                     progress.Report(100);
                     return;
@@ -419,9 +420,9 @@ namespace MediaInfoKeeper.ScheduledTask {
         private static string GetReleaseTag(ReleaseInfoService.ReleaseInfo releaseInfo) {
             if (releaseInfo == null) return null;
 
-            return string.IsNullOrWhiteSpace(releaseInfo.tag_name)
-                ? "0.0.0.0"
-                : releaseInfo.tag_name.Trim();
+            // Rolling beta tag is literally "beta"; the version lives in the release name.
+            return PluginVersionUtility.ExtractVersionLabel(releaseInfo.name, releaseInfo.tag_name)
+                   ?? "0.0.0.0";
         }
 
         private static Version ParseOptionalVersion(string value) {
